@@ -591,7 +591,7 @@ export function createHttpPatch(params: ProxyAgentParams, originals: typeof http
 						path: `${parsed.pathname}${parsed.search}`
 					};
 					if (parsed.username || parsed.password) {
-						options.auth = `${parsed.username}:${parsed.password}`;
+						options.auth = `${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`;
 					}
 					options = { ...urlOptions, ...options };
 				} else {
