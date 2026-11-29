@@ -52,6 +52,25 @@ describe('createProxyAuthorizationLookup', function () {
 		]);
 	});
 
+	it('looks up Basic credentials with the default port of proxies without a port', async function () {
+		const authInfos: ProxyAuthorizationInfo[] = [];
+		const lookup = createProxyAuthorizationLookup({
+			log,
+			lookupAuthorization: async authInfo => {
+				authInfos.push(authInfo);
+				return undefined;
+			},
+		});
+
+		await lookup('http://proxy.example:80', 'Basic realm="proxy realm"', {});
+		await lookup('https://proxy.example', 'Basic realm="proxy realm"', {});
+
+		assert.deepStrictEqual(authInfos, [
+			{ scheme: 'basic', host: 'proxy.example', port: 80, realm: 'proxy realm', isProxy: true, attempt: 1 },
+			{ scheme: 'basic', host: 'proxy.example', port: 443, realm: 'proxy realm', isProxy: true, attempt: 1 },
+		]);
+	});
+
 	it('reports requested authentication challenges', async function () {
 		const authenticationChallenges: string[][] = [];
 		const lookup = createProxyAuthorizationLookup({

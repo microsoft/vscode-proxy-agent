@@ -160,7 +160,8 @@ export function createProxyAuthorizationLookup(params: ProxyAuthorizationLookupP
 				const credentials = await params.lookupAuthorization({
 					scheme: 'basic',
 					host: url.hostname,
-					port: Number(url.port),
+					// Like Electron, with the scheme's default port when the proxy URL has none.
+					port: Number(url.port) || (url.protocol === 'https:' ? 443 : 80),
 					realm: realm || '',
 					isProxy: true,
 					attempt: state.basicAuthAttempt,
