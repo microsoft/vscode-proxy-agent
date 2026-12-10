@@ -24,8 +24,8 @@ function createParams(overrides: Partial<ProxyAgentParams>): ProxyAgentParams {
 }
 
 describe('resolveProxyByURL', function () {
-	it('preloads Node.js system certificates on macOS', async function () {
-		if (process.platform !== 'darwin') {
+	it('preloads Node.js system certificates on macOS and Windows', async function () {
+		if (process.platform !== 'darwin' && process.platform !== 'win32') {
 			this.skip();
 		}
 

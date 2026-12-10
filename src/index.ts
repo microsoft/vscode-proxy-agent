@@ -247,7 +247,7 @@ function toElectronProxyResult(configProxy: string): string {
 
 export function createProxyResolver(params: ProxyAgentParams) {
 	const { getProxyURL, log, proxyResolveTelemetry: proxyResolverTelemetry, env } = params;
-	if (process.platform === 'darwin' && params.loadSystemCertificatesFromNode() && (params.addCertificatesV1() || params.addCertificatesV2())) {
+	if (loadsNodeSystemCertificatesInWorker() && params.loadSystemCertificatesFromNode() && (params.addCertificatesV1() || params.addCertificatesV2())) {
 		void getOrLoadAdditionalCertificates(params)
 			.catch(err => log.error('ProxyResolver#loadSystemCertificates preload error', toErrorMessage(err)));
 	}
@@ -1410,8 +1410,17 @@ export function resetCaches() {
 	_systemCertificatesPromises.clear();
 }
 
+/**
+ * Reading the system certificates can block for seconds on macOS (trust evaluation through `trustd`, microsoft/vscode#333830)
+ * and intermittently on Windows (certificate stores, microsoft/vscode#352444). Elsewhere, Node.js reads them from OpenSSL's
+ * default certificate file and directory.
+ */
+function loadsNodeSystemCertificatesInWorker() {
+	return process.platform === 'darwin' || process.platform === 'win32';
+}
+
 async function readNodeSystemCertificates(log: Log): Promise<string[]> {
-	if (process.platform !== 'darwin') {
+	if (!loadsNodeSystemCertificatesInWorker()) {
 		return tls.getCACertificates('system');
 	}
 
