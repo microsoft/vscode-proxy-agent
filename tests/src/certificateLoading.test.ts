@@ -1,6 +1,6 @@
 import * as assert from 'assert';
 import * as tls from 'tls';
-import { getOrLoadAdditionalCertificates, loadSystemCertificates, Log, LogLevel, ProxyAgentParams, resetCaches } from '../../src';
+import { getOrLoadAdditionalCertificates, Log, LogLevel, ProxyAgentParams, resetCaches } from '../../src';
 
 function createParams(loadAdditionalCertificates: () => Promise<string[]>): ProxyAgentParams {
 	const noop = () => { };
@@ -38,27 +38,36 @@ describe('certificate loading', function () {
 		assert.deepStrictEqual(await getOrLoadAdditionalCertificates(params), ['certificate']);
 	});
 
-	it('starts a single worker for concurrent Node.js system certificate loads on macOS and Windows', async function () {
+	it('loads Node.js system certificates in a single worker for concurrent loads on macOS and Windows', async function () {
 		if (process.platform !== 'darwin' && process.platform !== 'win32') {
 			this.skip();
 		}
 
+		// The compiled package, because the worker's JavaScript file only exists next to the compiled loader.
+		const compiled: typeof import('../../src') = require('../../out');
 		const debugMessages: string[] = [];
+		const problems: string[] = [];
 		const noop = () => { };
-		const log: Log = { trace: noop, debug: message => debugMessages.push(message), info: noop, warn: noop, error: noop };
+		const log: Log = { trace: noop, debug: message => debugMessages.push(message), info: noop, warn: (...args) => problems.push(args.join(' ')), error: (...args) => problems.push(args.join(' ')) };
 		const params = { loadSystemCertificatesFromNode: () => true, log };
 
-		const first = loadSystemCertificates(params);
-		const second = loadSystemCertificates(params);
-		assert.strictEqual(second, first);
-		const certs = await first;
-		const systemCerts = new Set(tls.getCACertificates('system'));
-		assert.deepStrictEqual({
-			workerStarts: debugMessages.filter(message => message === 'ProxyResolver#loadSystemCertificates starting worker').length,
-			loadedSystemCertificates: certs.length > 0 && certs.every(cert => systemCerts.has(cert)),
-		}, {
-			workerStarts: 1,
-			loadedSystemCertificates: true,
-		});
+		try {
+			const first = compiled.loadSystemCertificates(params);
+			const second = compiled.loadSystemCertificates(params);
+			assert.strictEqual(second, first);
+			const certs = await first;
+			const systemCerts = new Set(tls.getCACertificates('system'));
+			assert.deepStrictEqual({
+				workerStarts: debugMessages.filter(message => message === 'ProxyResolver#loadSystemCertificates starting worker').length,
+				problems,
+				loadedSystemCertificates: certs.length > 0 && certs.every(cert => systemCerts.has(cert)),
+			}, {
+				workerStarts: 1,
+				problems: [],
+				loadedSystemCertificates: true,
+			});
+		} finally {
+			compiled.resetCaches();
+		}
 	});
 });
