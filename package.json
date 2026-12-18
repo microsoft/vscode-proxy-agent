@@ -47,6 +47,10 @@
     "ts-node": "^10.9.2",
     "typescript": "^5.2.2"
   },
+  "overrides": {
+    "glob": "^14.0.6",
+    "minimatch": "^11.0.8"
+  },
   "scripts": {
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",

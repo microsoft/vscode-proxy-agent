@@ -19,5 +19,9 @@
     "ts-node": "^10.9.2",
     "typescript": "^5.2.2",
     "undici": "^7.2.0"
+  },
+  "overrides": {
+    "glob": "^14.0.6",
+    "minimatch": "^11.0.8"
   }
 }
