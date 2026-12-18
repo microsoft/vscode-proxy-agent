@@ -1,6 +1,9 @@
 # Change Log
 Notable changes will be documented here.
 
+## [0.48.0]
+- Connect to SOCKS proxies without TLS in the `fetch` patch, as the `http`/`https` patches and Electron do. Only HTTPS proxies get TLS to the proxy ([microsoft/vscode#245971](https://github.com/microsoft/vscode/issues/245971))
+
 ## [0.47.0]
 - Load Node.js system certificates in a worker on Windows too, to avoid blocking the main thread, and start loading them when the proxy resolver is created, as on macOS ([microsoft/vscode#352444](https://github.com/microsoft/vscode/issues/352444))
 
