@@ -1,6 +1,6 @@
 {
   "name": "@vscode/proxy-agent",
-  "version": "0.45.0",
+  "version": "0.47.0",
   "description": "NodeJS http(s) agent implementation for VS Code",
   "main": "out/index.js",
   "types": "out/index.d.ts",
@@ -37,20 +37,20 @@
     "http-proxy-agent": "^7.0.0",
     "https-proxy-agent": "^7.0.2",
     "socks-proxy-agent": "^8.0.1",
-    "undici": "^7.2.0"
+    "undici": "^7.30.4"
   },
   "devDependencies": {
     "@types/debug": "^4.1.9",
     "@types/mocha": "^10.0.10",
     "@types/node": "^22.18.10",
-    "mocha": "^11.7.5",
+    "mocha": "^12.0.3",
     "ts-node": "^10.9.2",
     "typescript": "^5.2.2"
   },
   "scripts": {
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "test:unit": "mocha --exit -r ts-node/register tests/src/**/*.test.ts",
+    "test:unit": "npm run compile && mocha --exit -r ts-node/register tests/src/**/*.test.ts",
     "test": "npm run test:unit && cd tests && docker compose run --rm test-direct-client && docker compose run --rm test-proxy-client; e=$?; docker compose down; exit $e"
   },
   "optionalDependencies": {
