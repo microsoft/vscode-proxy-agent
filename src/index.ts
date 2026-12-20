@@ -284,7 +284,7 @@ export function createProxyResolver(params: ProxyAgentParams) {
 		}
 	}
 
-	function getCacheKey(url: nodeurl.URL) {
+	function getCacheKey(url: TargetURL) {
 		// Expecting proxies to usually be the same per scheme://host:port. Assuming that for performance.
 		return `${url.protocol}//${url.host}`;
 	}
@@ -329,7 +329,7 @@ export function createProxyResolver(params: ProxyAgentParams) {
 		results = [];
 	}
 
-	function resolveProxyWithRequest(flags: { useProxySettings: boolean, addCertificatesV1: boolean, testCertificates?: (string | Buffer)[] }, req: http.ClientRequest, opts: http.RequestOptions, url: string, callback: (proxy?: string) => void) {
+	function resolveProxyWithRequest(flags: { useProxySettings: boolean, addCertificatesV1: boolean, testCertificates?: (string | Buffer)[] }, req: http.ClientRequest, opts: http.RequestOptions, url: string, callback: (proxy?: string, err?: unknown) => void) {
 		if (!timeout) {
 			timeout = setTimeout(logEvent, 10 * 60 * 1000);
 		}
@@ -341,12 +341,18 @@ export function createProxyResolver(params: ProxyAgentParams) {
 				callback('DIRECT');
 				return;
 			}
-			useProxySettings(url, req, stackText, callback);
+			try {
+				useProxySettings(url, req, stackText, proxy => callback(proxy));
+			} catch (err) {
+				// Report through the callback, when certificates are loaded there is no caller left to throw to.
+				log.error('ProxyResolver#resolveProxyWithRequest', toErrorMessage(err));
+				callback(undefined, err);
+			}
 		}, flags.testCertificates);
 	}
 
 	function useProxySettings(url: string, req: http.ClientRequest | undefined, stackText: string, callback: (proxy: string | undefined, source: ProxyResolveSource) => void) {
-		const parsedUrl = new nodeurl.URL(url);
+		const parsedUrl = parseTargetURL(url);
 
 		const hostname = parsedUrl.hostname.replace(/^\[(.*)\]$/, '$1'); // WHATWG URL keeps the brackets around IPv6 addresses.
 		if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '::ffff:7f00:1') {
@@ -458,6 +464,26 @@ export function createProxyResolver(params: ProxyAgentParams) {
 	};
 }
 
+type TargetURL = Pick<nodeurl.URL, 'protocol' | 'host' | 'hostname' | 'port'>;
+
+/**
+ * Node accepts request hostnames that WHATWG URL rejects, such as `service.123` (taken for an invalid IPv4 address)
+ * and `[fe80::1%eth0]` (IPv6 zone identifier). Falls back to extracting the parts needed for the proxy resolution.
+ */
+function parseTargetURL(url: string): TargetURL {
+	try {
+		return new nodeurl.URL(url);
+	} catch (err) {
+		const match = /^([a-z][a-z\d+.-]*:)\/\/(?:[^\\/?#]*@)?(\[[^\s\[\]\\/?#@]+\]|[^\s\[\]\\/?#@:]+)(?::(\d*))?(?=[/?#]|$)/i.exec(url);
+		if (!match) {
+			throw err;
+		}
+		const [, protocol, rawHostname, port = ''] = match;
+		const hostname = rawHostname.toLowerCase();
+		return { protocol: protocol.toLowerCase(), host: port ? `${hostname}:${port}` : hostname, hostname, port };
+	}
+}
+
 function collectResult(results: ConnectionResult[], resolveProxy: string, connection: string, req: http.ClientRequest) {
 	const proxy = resolveProxy ? String(resolveProxy).trim().split(/\s+/, 1)[0] : 'EMPTY';
 	req.on('response', res => {
@@ -542,7 +568,7 @@ function noProxyFromConfig(noProxy: string[]) {
 
 export type ProxySupportSetting = 'override' | 'fallback' | 'on' | 'off';
 
-export type ResolveProxyWithRequest = (flags: { useProxySettings: boolean, addCertificatesV1: boolean, testCertificates?: (string | Buffer)[] }, req: http.ClientRequest, opts: http.RequestOptions, url: string, callback: (proxy?: string) => void) => void;
+export type ResolveProxyWithRequest = (flags: { useProxySettings: boolean, addCertificatesV1: boolean, testCertificates?: (string | Buffer)[] }, req: http.ClientRequest, opts: http.RequestOptions, url: string, callback: (proxy?: string, err?: unknown) => void) => void;
 
 export function createHttpPatch(params: ProxyAgentParams, originals: typeof http | typeof https, resolveProxy: ResolveProxyWithRequest) {
 	return {
@@ -597,7 +623,7 @@ export function createHttpPatch(params: ProxyAgentParams, originals: typeof http
 				} else {
 					options = { ...options };
 				}
-				const resolveP = (req: http.ClientRequest, opts: http.RequestOptions, url: string): Promise<string | undefined> => new Promise<string | undefined>(resolve => resolveProxy({ useProxySettings, addCertificatesV1, testCertificates: (options as SecureContextOptionsPatch).testCertificates }, req, opts, url, resolve));
+				const resolveP = (req: http.ClientRequest, opts: http.RequestOptions, url: string): Promise<string | undefined> => new Promise<string | undefined>((resolve, reject) => resolveProxy({ useProxySettings, addCertificatesV1, testCertificates: (options as SecureContextOptionsPatch).testCertificates }, req, opts, url, (proxy, err) => err ? reject(err) : resolve(proxy)));
 				const host = options.hostname || options.host;
 				const isLocalhost = !host || host === 'localhost' || host === '127.0.0.1'; // Avoiding https://github.com/microsoft/vscode/issues/120354
 				const agent = createPacProxyAgent(resolveP, {

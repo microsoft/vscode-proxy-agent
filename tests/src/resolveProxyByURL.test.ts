@@ -1,7 +1,8 @@
 import * as assert from 'assert';
 import { spawnSync } from 'child_process';
+import * as https from 'https';
 import * as path from 'path';
-import { createProxyResolver, getOrLoadAdditionalCertificates, loadSystemCertificates, Log, LogLevel, ProxyAgentParams, resetCaches } from '../../src';
+import { createHttpPatch, createProxyResolver, getOrLoadAdditionalCertificates, loadSystemCertificates, Log, LogLevel, ProxyAgentParams, resetCaches } from '../../src';
 
 function createParams(overrides: Partial<ProxyAgentParams>): ProxyAgentParams {
 	const noop = () => { };
@@ -97,6 +98,57 @@ describe('resolveProxyByURL', function () {
 			{ url: 'http://default.example.com:8080', type: 'PROXY', source: 'system_cached', result: 'PROXY default.example.com:8080' },
 		]);
 	});
+
+	for (const host of ['service.123', '[fe80::1%eth0]']) {
+		it(`resolves ${host}, which WHATWG URL rejects`, async function () {
+			const { resolveProxyByURL } = createProxyResolver(createParams({
+				getProxyURL: () => 'http://proxy.example.com:8080',
+			}));
+			assert.strictEqual((await resolveProxyByURL(`http://${host}/`)).url, 'http://proxy.example.com:8080');
+
+			const { resolveProxyByURL: resolveSystem } = createProxyResolver(createParams({
+				resolveProxy: async url => `PROXY ${url.includes(':8443/') ? '8443' : 'default'}.example.com:8080`,
+			}));
+			const results = [];
+			for (const url of [`https://${host}/a`, `https://${host}:8443/a`, `https://${host}/b`]) {
+				const { result, source } = await resolveSystem(url);
+				results.push([result, source]);
+			}
+			assert.deepStrictEqual(results, [
+				['PROXY default.example.com:8080', 'system'],
+				['PROXY 8443.example.com:8080', 'system'],
+				['PROXY default.example.com:8080', 'system_cached'],
+			]);
+		});
+	}
+
+	it('applies no-proxy entries to hostnames WHATWG URL rejects', async function () {
+		const { resolveProxyByURL } = createProxyResolver(createParams({
+			getProxyURL: () => 'http://proxy.example.com:8080',
+			getNoProxyConfig: () => ['service.123:8443'],
+		}));
+		assert.deepStrictEqual([
+			(await resolveProxyByURL('https://user:pass@Service.123:8443/')).source,
+			(await resolveProxyByURL('https://service.123/')).source,
+		], ['noProxyConfig', 'setting']);
+	});
+
+	for (const addCertificatesV1 of [false, true]) {
+		it(`fails the request when the URL cannot be parsed (addCertificatesV1: ${addCertificatesV1})`, async function () {
+			const params = createParams({
+				getProxySupport: () => 'override',
+				addCertificatesV1: () => addCertificatesV1,
+				loadAdditionalCertificates: async () => [],
+			});
+			const request = createHttpPatch(params, https, createProxyResolver(params).resolveProxyWithRequest).request as typeof https.request;
+			const err = await new Promise<NodeJS.ErrnoException>((resolve, reject) => {
+				request({ hostname: 'not a host', path: '/' }, () => reject(new Error('Unexpected response')))
+					.on('error', resolve)
+					.end();
+			});
+			assert.strictEqual(err.code, 'ERR_INVALID_URL');
+		});
+	}
 
 	it('does not emit the url.parse() deprecation warning (DEP0169)', function () {
 		const script = `require('./src').createProxyResolver({ ${[
