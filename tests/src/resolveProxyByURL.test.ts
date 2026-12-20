@@ -150,6 +150,38 @@ describe('resolveProxyByURL', function () {
 		});
 	}
 
+	for (const [kind, createNoProxyParams] of [
+		['http.noProxy', (noProxy: string) => ({ getNoProxyConfig: () => [noProxy] })],
+		['NO_PROXY', (noProxy: string) => ({ env: { NO_PROXY: noProxy } })],
+	] as [string, (noProxy: string) => Partial<ProxyAgentParams>][]) {
+		it(`matches IPv4 addresses in ${kind} in any notation, keeping suffix and port matching`, async function () {
+			const bypassed = async (noProxy: string, url: string) => {
+				const { resolveProxyByURL } = createProxyResolver(createParams({
+					getProxyURL: () => 'http://proxy.example.com:8080',
+					...createNoProxyParams(noProxy),
+				}));
+				return (await resolveProxyByURL(url)).type === 'DIRECT';
+			};
+			const expected: [string, string, boolean][] = [
+				['192.168.001.001', 'http://192.168.001.001/', true],
+				['192.168.001.001', 'http://192.168.1.1/', true],
+				['192.168.1.1', 'http://192.168.001.001/', true],
+				['192.168.001.001', 'http://192.168.1.2/', false],
+				['0x0a.0.0.1:8443', 'https://0x0a.0.0.1:8443/', true],
+				['0x0a.0.0.1:8443', 'https://0x0a.0.0.1/', false],
+				['123', 'http://service.123/', true],
+				['0.1', 'http://10.0.0.1/', true],
+				['example.com', 'http://a.example.com/', true],
+				['example.com', 'http://notexample.com/', false],
+			];
+			const actual = [];
+			for (const [noProxy, url] of expected) {
+				actual.push([noProxy, url, await bypassed(noProxy, url)]);
+			}
+			assert.deepStrictEqual(actual, expected);
+		});
+	}
+
 	it('does not emit the url.parse() deprecation warning (DEP0169)', function () {
 		const script = `require('./src').createProxyResolver({ ${[
 			'getProxyURL: () => undefined',

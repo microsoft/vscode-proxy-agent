@@ -532,6 +532,19 @@ function proxyFromConfigURL(configURL: string | undefined) {
 	return undefined;
 }
 
+/**
+ * Returns the IPv4 address in the form WHATWG URL gives request hostnames, or `undefined` if the name is not an IPv4
+ * address. E.g., "192.168.001.001" → "192.168.1.1"
+ */
+function toCanonicalIPv4(name: string): string | undefined {
+	try {
+		const { hostname } = new nodeurl.URL(`http://${name}/`);
+		return net.isIPv4(hostname) ? hostname : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 function shouldBypassProxy(value: string[]) {
 	if (value.includes("*")) {
 		return () => true;
@@ -540,9 +553,11 @@ function shouldBypassProxy(value: string[]) {
 		.map(s => s.trim().split(':', 2))
 		.map(([name, port]) => ({ name, port }))
 		.filter(filter => !!filter.name)
-		.map(({ name, port }) => {
+		.flatMap(({ name, port }) => {
 			const domain = name[0] === '.' ? name : `.${name}`;
-			return { domain, port };
+			// In addition to the name as written, because that can also be a suffix (e.g., `123` for `service.123`).
+			const ipv4 = toCanonicalIPv4(name);
+			return ipv4 && ipv4 !== name ? [{ domain, port }, { domain: `.${ipv4}`, port }] : [{ domain, port }];
 		});
 	if (!filters.length) {
 		return () => false;
