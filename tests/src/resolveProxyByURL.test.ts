@@ -193,11 +193,13 @@ describe('resolveProxyByURL', function () {
 			'resolveProxy: async () => "DIRECT"',
 			'env: {}',
 		].join(', ')} }).resolveProxyByURL('https://example.com/');`;
-		const { status, stderr } = spawnSync(process.execPath, ['--throw-deprecation', '-r', 'ts-node/register', '-e', script], {
+		// Before Node.js 24, DEP0169 is only emitted with --pending-deprecation.
+		const { status, stderr } = spawnSync(process.execPath, ['--pending-deprecation', '-r', 'ts-node/register', '-e', script], {
 			cwd: path.join(__dirname, '..', '..'),
 			encoding: 'utf8',
 		});
-		assert.deepStrictEqual({ status, stderr }, { status: 0, stderr: '' });
+		assert.strictEqual(status, 0, stderr);
+		assert.doesNotMatch(stderr, /DEP0169/); // Other warnings, e.g., from dependencies, are not of interest.
 	});
 
 	it('reports the http.proxy setting source', async function () {
