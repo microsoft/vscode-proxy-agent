@@ -1,6 +1,7 @@
 import * as assert from 'assert';
 import * as tls from 'tls';
 import { getOrLoadAdditionalCertificates, Log, LogLevel, ProxyAgentParams, resetCaches } from '../../src';
+import { readNodeSystemCertificates } from '../../src/systemCertificates';
 
 function createParams(loadAdditionalCertificates: () => Promise<string[]>): ProxyAgentParams {
 	const noop = () => { };
@@ -69,5 +70,29 @@ describe('certificate loading', function () {
 		} finally {
 			compiled.resetCaches();
 		}
+	});
+
+	it('falls back to the main thread when the system certificate worker times out', async function () {
+		if (process.platform !== 'darwin' && process.platform !== 'win32') {
+			this.skip();
+		}
+
+		const warnings: string[] = [];
+		const noop = () => { };
+		const log: Log = { trace: noop, debug: noop, info: noop, warn: (...args) => warnings.push(args.join(' ')), error: noop };
+
+		const certs = await readNodeSystemCertificates(log, {
+			workerPath: 'setInterval(() => {}, 1000);',
+			workerOptions: { eval: true },
+			timeoutMs: 100,
+		});
+
+		assert.deepStrictEqual({
+			matchesSystemCerts: certs.length > 0 && certs.length === tls.getCACertificates('system').length,
+			timedOut: warnings.some(warning => warning.includes('timed out after 100ms')),
+		}, {
+			matchesSystemCerts: true,
+			timedOut: true,
+		});
 	});
 });

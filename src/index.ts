@@ -9,15 +9,14 @@ import type * as https from 'https';
 import * as tls from 'tls';
 import * as nodeurl from 'url';
 import * as os from 'os';
-import * as path from 'path';
 import * as fs from 'fs';
 import * as cp from 'child_process';
 import * as crypto from 'crypto';
 import * as undici from 'undici';
 import * as stream from 'stream';
-import { Worker } from 'worker_threads';
 
 import { createPacProxyAgent, getProxyURLFromResolverResult, PacProxyAgent, ProxyResolveType } from './agent';
+import { loadsNodeSystemCertificatesInWorker, readNodeSystemCertificates } from './systemCertificates';
 import type { IncomingHttpHeaders } from 'undici/types/header';
 
 export enum LogLevel {
@@ -1409,57 +1408,6 @@ export function loadSystemCertificates(params: CertificateParams) {
 export function resetCaches() {
 	_certs.clear();
 	_systemCertificatesPromises.clear();
-}
-
-/**
- * Reading the system certificates can block for seconds on macOS (trust evaluation through `trustd`, microsoft/vscode#333830)
- * and intermittently on Windows (certificate stores, microsoft/vscode#352444). Elsewhere, Node.js reads them from OpenSSL's
- * default certificate file and directory.
- */
-function loadsNodeSystemCertificatesInWorker() {
-	return process.platform === 'darwin' || process.platform === 'win32';
-}
-
-async function readNodeSystemCertificates(log: Log): Promise<string[]> {
-	if (!loadsNodeSystemCertificatesInWorker()) {
-		return tls.getCACertificates('system');
-	}
-
-	try {
-		return await new Promise<string[]>((resolve, reject) => {
-			log.debug('ProxyResolver#loadSystemCertificates starting worker');
-			const workerStart = Date.now();
-			const worker = new Worker(path.join(__dirname, 'systemCertificatesWorker.js'), { name: 'System certificate loader' });
-			worker.unref();
-			let settled = false;
-			worker.once('message', (certs: unknown) => {
-				settled = true;
-				if (!isStringArray(certs)) {
-					void worker.terminate();
-					reject(new Error('System certificate worker returned an invalid result'));
-					return;
-				}
-				resolve(certs);
-			});
-			worker.once('error', err => {
-				settled = true;
-				reject(err);
-			});
-			worker.once('exit', code => {
-				log.debug(`ProxyResolver#loadSystemCertificates worker exited (${Date.now() - workerStart}ms)`, code);
-				if (!settled) {
-					reject(new Error(`System certificate worker exited with code ${code}`));
-				}
-			});
-		});
-	} catch (err) {
-		log.warn('ProxyResolver#loadSystemCertificates worker failed, falling back to main thread', toErrorMessage(err));
-		return tls.getCACertificates('system');
-	}
-}
-
-function isStringArray(value: unknown): value is string[] {
-	return Array.isArray(value) && value.every(item => typeof item === 'string');
 }
 
 async function readSystemCertificates(): Promise<string[]> {
