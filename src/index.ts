@@ -364,19 +364,22 @@ export function createProxyResolver(params: ProxyAgentParams) {
 
 		const secureEndpoint = parsedUrl.protocol === 'https:';
 		const defaultPort = secureEndpoint ? 443 : 80;
+		const port = String(parsedUrl.port || defaultPort);
+		const bypassesProxy = (noProxy: (hostname: string, port: string) => boolean) =>
+			noProxy(hostname, port) || (!!parsedUrl.originalHostname && noProxy(parsedUrl.originalHostname, port));
 
 		// if there are any config entries present then env variables are ignored
 		let noProxyConfig = params.getNoProxyConfig ? params.getNoProxyConfig() : [];
 		if (noProxyConfig.length) {
 			let configNoProxy = noProxyFromConfig(noProxyConfig); // Not standardized.
-			if (typeof hostname === 'string' && configNoProxy(hostname, String(parsedUrl.port || defaultPort))) {
+			if (typeof hostname === 'string' && bypassesProxy(configNoProxy)) {
 				configNoProxyCount++;
 				callback('DIRECT', 'noProxyConfig');
 				log.debug('ProxyResolver#resolveProxy configNoProxy', url, 'DIRECT', stackText);
 				return;
 			}
 		} else {
-			if (typeof hostname === 'string' && envNoProxy(hostname, String(parsedUrl.port || defaultPort))) {
+			if (typeof hostname === 'string' && bypassesProxy(envNoProxy)) {
 				envNoProxyCount++;
 				callback('DIRECT', 'noProxyEnv');
 				log.debug('ProxyResolver#resolveProxy envNoProxy', url, 'DIRECT', stackText);
@@ -464,24 +467,46 @@ export function createProxyResolver(params: ProxyAgentParams) {
 	};
 }
 
-type TargetURL = Pick<nodeurl.URL, 'protocol' | 'host' | 'hostname' | 'port'>;
+interface TargetURL extends Pick<nodeurl.URL, 'protocol' | 'host' | 'hostname' | 'port'> {
+	/** The IPv4 address as written if WHATWG URL normalized it, e.g., `192.168.001.001` for `192.168.1.1`. */
+	originalHostname?: string;
+}
+
+const targetURLPattern = /^([a-z][a-z\d+.-]*:)\/\/(?:[^\\/?#]*@)?(\[[^\s\[\]\\/?#@]+\]|[^\s\[\]\\/?#@:]+)(?::(\d*))?(?=[/?#]|$)/i;
 
 /**
  * Node accepts request hostnames that WHATWG URL rejects, such as `service.123` (taken for an invalid IPv4 address)
  * and `[fe80::1%eth0]` (IPv6 zone identifier). Falls back to extracting the parts needed for the proxy resolution.
  */
 function parseTargetURL(url: string): TargetURL {
+	const match = targetURLPattern.exec(url);
 	try {
-		return new nodeurl.URL(url);
+		const { protocol, host, hostname, port } = new nodeurl.URL(url);
+		// No-proxy entries can be suffixes of the address as written, e.g., `168.001.001`.
+		const originalHostname = match && net.isIPv4(hostname) ? match[2].toLowerCase() : undefined;
+		return { protocol, host, hostname, port, originalHostname: originalHostname !== hostname ? originalHostname : undefined };
 	} catch (err) {
-		const match = /^([a-z][a-z\d+.-]*:)\/\/(?:[^\\/?#]*@)?(\[[^\s\[\]\\/?#@]+\]|[^\s\[\]\\/?#@:]+)(?::(\d*))?(?=[/?#]|$)/i.exec(url);
-		if (!match) {
+		const hostname = match && toASCIIHostname(match[2]);
+		if (!match || !hostname) {
 			throw err;
 		}
-		const [, protocol, rawHostname, port = ''] = match;
-		const hostname = rawHostname.toLowerCase();
+		const [, protocol, , port = ''] = match;
 		return { protocol: protocol.toLowerCase(), host: port ? `${hostname}:${port}` : hostname, hostname, port };
 	}
+}
+
+/**
+ * Lowercases a hostname and converts internationalized labels to ASCII (Punycode) like `url.parse()` did, but without
+ * WHATWG URL's IPv4 parsing of the last label. Keeps the case of an IPv6 zone identifier, which can be case-sensitive.
+ */
+function toASCIIHostname(hostname: string): string | undefined {
+	if (hostname.startsWith('[')) {
+		const zone = hostname.indexOf('%');
+		return zone === -1 ? hostname.toLowerCase() : hostname.slice(0, zone).toLowerCase() + hostname.slice(zone);
+	}
+	const labels = hostname.toLowerCase().split('.');
+	const asciiLabels = labels.map(label => /[^\x00-\x7f]/.test(label) ? nodeurl.domainToASCII(label) : label);
+	return asciiLabels.some((label, i) => !label && labels[i]) ? undefined : asciiLabels.join('.'); // Empty if invalid.
 }
 
 function collectResult(results: ConnectionResult[], resolveProxy: string, connection: string, req: http.ClientRequest) {
@@ -537,6 +562,9 @@ function proxyFromConfigURL(configURL: string | undefined) {
  * address. E.g., "192.168.001.001" → "192.168.1.1"
  */
 function toCanonicalIPv4(name: string): string | undefined {
+	if (!/^[\da-fx.]+$/i.test(name)) {
+		return undefined; // E.g., a CIDR range (`192.168.1.1/24`) or a URL with a path, which would parse as the address alone.
+	}
 	try {
 		const { hostname } = new nodeurl.URL(`http://${name}/`);
 		return net.isIPv4(hostname) ? hostname : undefined;
@@ -563,8 +591,13 @@ function shouldBypassProxy(value: string[]) {
 		return () => false;
 	}
 	return (hostname: string, port: string) => filters.some(({ domain, port: filterPort }) => {
-		return `.${hostname.toLowerCase()}`.endsWith(domain) && (!filterPort || port === filterPort);
+		return `.${hostname.toLowerCase()}`.endsWith(domain) && (!filterPort || isSamePort(port, filterPort));
 	});
+}
+
+/** Compares numerically, because WHATWG URL drops leading zeros (e.g., `08443` → `8443`) while the filter keeps them. */
+function isSamePort(port: string, filterPort: string) {
+	return port === filterPort || /^\d+$/.test(port) && /^\d+$/.test(filterPort) && Number(port) === Number(filterPort);
 }
 
 function noProxyFromEnv(envValue?: string) {

@@ -122,6 +122,16 @@ describe('resolveProxyByURL', function () {
 		});
 	}
 
+	it('keeps the case of IPv6 zone identifiers, which can be case-sensitive', async function () {
+		const { resolveProxyByURL } = createProxyResolver(createParams({
+			resolveProxy: async url => `PROXY ${url.includes('%EN0') ? 'upper' : 'lower'}.example.com:8080`,
+		}));
+		assert.deepStrictEqual([
+			(await resolveProxyByURL('http://[FE80::1%EN0]/')).result,
+			(await resolveProxyByURL('http://[fe80::1%en0]/')).result,
+		], ['PROXY upper.example.com:8080', 'PROXY lower.example.com:8080']);
+	});
+
 	it('applies no-proxy entries to hostnames WHATWG URL rejects', async function () {
 		const { resolveProxyByURL } = createProxyResolver(createParams({
 			getProxyURL: () => 'http://proxy.example.com:8080',
@@ -173,6 +183,12 @@ describe('resolveProxyByURL', function () {
 				['0.1', 'http://10.0.0.1/', true],
 				['example.com', 'http://a.example.com/', true],
 				['example.com', 'http://notexample.com/', false],
+				['168.001.001', 'http://192.168.001.001/', true],
+				['192.168.1.1/24', 'http://192.168.1.1/', false],
+				['user@192.168.1.1', 'http://192.168.1.1/', false],
+				['example.com:08443', 'https://example.com:08443/', true],
+				['example.com:08443', 'https://example.com:8443/', true],
+				['xn--bcher-kva.123', 'http://BÜCHER.123/', true],
 			];
 			const actual = [];
 			for (const [noProxy, url] of expected) {
@@ -193,9 +209,11 @@ describe('resolveProxyByURL', function () {
 			'resolveProxy: async () => "DIRECT"',
 			'env: {}',
 		].join(', ')} }).resolveProxyByURL('https://example.com/');`;
+		this.timeout(20000); // Starting a Node.js process with ts-node can take a few seconds in CI.
 		// Before Node.js 24, DEP0169 is only emitted with --pending-deprecation.
 		const { status, stderr } = spawnSync(process.execPath, ['--pending-deprecation', '-r', 'ts-node/register', '-e', script], {
 			cwd: path.join(__dirname, '..', '..'),
+			env: { ...process.env, TS_NODE_TRANSPILE_ONLY: 'true' }, // The test run already type-checks the source.
 			encoding: 'utf8',
 		});
 		assert.strictEqual(status, 0, stderr);
