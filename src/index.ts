@@ -284,9 +284,9 @@ export function createProxyResolver(params: ProxyAgentParams) {
 		}
 	}
 
-	function getCacheKey(url: nodeurl.UrlWithStringQuery) {
+	function getCacheKey(url: TargetURL) {
 		// Expecting proxies to usually be the same per scheme://host:port. Assuming that for performance.
-		return nodeurl.format({ ...url, ...{ pathname: undefined, search: undefined, hash: undefined } });
+		return `${url.protocol}//${url.host}`;
 	}
 	function getCachedProxy(key: string) {
 		checkAndFlushCacheIfNetworkChanged();
@@ -329,7 +329,7 @@ export function createProxyResolver(params: ProxyAgentParams) {
 		results = [];
 	}
 
-	function resolveProxyWithRequest(flags: { useProxySettings: boolean, addCertificatesV1: boolean, testCertificates?: (string | Buffer)[] }, req: http.ClientRequest, opts: http.RequestOptions, url: string, callback: (proxy?: string) => void) {
+	function resolveProxyWithRequest(flags: { useProxySettings: boolean, addCertificatesV1: boolean, testCertificates?: (string | Buffer)[] }, req: http.ClientRequest, opts: http.RequestOptions, url: string, callback: (proxy?: string, err?: unknown) => void) {
 		if (!timeout) {
 			timeout = setTimeout(logEvent, 10 * 60 * 1000);
 		}
@@ -341,15 +341,21 @@ export function createProxyResolver(params: ProxyAgentParams) {
 				callback('DIRECT');
 				return;
 			}
-			useProxySettings(url, req, stackText, callback);
+			try {
+				useProxySettings(url, req, stackText, proxy => callback(proxy));
+			} catch (err) {
+				// Report through the callback, when certificates are loaded there is no caller left to throw to.
+				log.error('ProxyResolver#resolveProxyWithRequest', toErrorMessage(err));
+				callback(undefined, err);
+			}
 		}, flags.testCertificates);
 	}
 
 	function useProxySettings(url: string, req: http.ClientRequest | undefined, stackText: string, callback: (proxy: string | undefined, source: ProxyResolveSource) => void) {
-		const parsedUrl = nodeurl.parse(url); // Coming from Node's URL, sticking with that.
+		const parsedUrl = parseTargetURL(url);
 
-		const hostname = parsedUrl.hostname;
-		if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '::ffff:127.0.0.1') {
+		const hostname = parsedUrl.hostname.replace(/^\[(.*)\]$/, '$1'); // WHATWG URL keeps the brackets around IPv6 addresses.
+		if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '::ffff:7f00:1') {
 			localhostCount++;
 			callback('DIRECT', 'localhost');
 			log.debug('ProxyResolver#resolveProxy localhost', url, 'DIRECT', stackText);
@@ -358,19 +364,22 @@ export function createProxyResolver(params: ProxyAgentParams) {
 
 		const secureEndpoint = parsedUrl.protocol === 'https:';
 		const defaultPort = secureEndpoint ? 443 : 80;
+		const port = String(parsedUrl.port || defaultPort);
+		const bypassesProxy = (noProxy: (hostname: string, port: string) => boolean) =>
+			noProxy(hostname, port) || (!!parsedUrl.originalHostname && noProxy(parsedUrl.originalHostname, port));
 
 		// if there are any config entries present then env variables are ignored
 		let noProxyConfig = params.getNoProxyConfig ? params.getNoProxyConfig() : [];
 		if (noProxyConfig.length) {
 			let configNoProxy = noProxyFromConfig(noProxyConfig); // Not standardized.
-			if (typeof hostname === 'string' && configNoProxy(hostname, String(parsedUrl.port || defaultPort))) {
+			if (typeof hostname === 'string' && bypassesProxy(configNoProxy)) {
 				configNoProxyCount++;
 				callback('DIRECT', 'noProxyConfig');
 				log.debug('ProxyResolver#resolveProxy configNoProxy', url, 'DIRECT', stackText);
 				return;
 			}
 		} else {
-			if (typeof hostname === 'string' && envNoProxy(hostname, String(parsedUrl.port || defaultPort))) {
+			if (typeof hostname === 'string' && bypassesProxy(envNoProxy)) {
 				envNoProxyCount++;
 				callback('DIRECT', 'noProxyEnv');
 				log.debug('ProxyResolver#resolveProxy envNoProxy', url, 'DIRECT', stackText);
@@ -458,6 +467,48 @@ export function createProxyResolver(params: ProxyAgentParams) {
 	};
 }
 
+interface TargetURL extends Pick<nodeurl.URL, 'protocol' | 'host' | 'hostname' | 'port'> {
+	/** The IPv4 address as written if WHATWG URL normalized it, e.g., `192.168.001.001` for `192.168.1.1`. */
+	originalHostname?: string;
+}
+
+const targetURLPattern = /^([a-z][a-z\d+.-]*:)\/\/(?:[^\\/?#]*@)?(\[[^\s\[\]\\/?#@]+\]|[^\s\[\]\\/?#@:]+)(?::(\d*))?(?=[/?#]|$)/i;
+
+/**
+ * Node accepts request hostnames that WHATWG URL rejects, such as `service.123` (taken for an invalid IPv4 address)
+ * and `[fe80::1%eth0]` (IPv6 zone identifier). Falls back to extracting the parts needed for the proxy resolution.
+ */
+function parseTargetURL(url: string): TargetURL {
+	const match = targetURLPattern.exec(url);
+	try {
+		const { protocol, host, hostname, port } = new nodeurl.URL(url);
+		// No-proxy entries can be suffixes of the address as written, e.g., `168.001.001`.
+		const originalHostname = match && net.isIPv4(hostname) ? match[2].toLowerCase() : undefined;
+		return { protocol, host, hostname, port, originalHostname: originalHostname !== hostname ? originalHostname : undefined };
+	} catch (err) {
+		const hostname = match && toASCIIHostname(match[2]);
+		if (!match || !hostname) {
+			throw err;
+		}
+		const [, protocol, , port = ''] = match;
+		return { protocol: protocol.toLowerCase(), host: port ? `${hostname}:${port}` : hostname, hostname, port };
+	}
+}
+
+/**
+ * Lowercases a hostname and converts internationalized labels to ASCII (Punycode) like `url.parse()` did, but without
+ * WHATWG URL's IPv4 parsing of the last label. Keeps the case of an IPv6 zone identifier, which can be case-sensitive.
+ */
+function toASCIIHostname(hostname: string): string | undefined {
+	if (hostname.startsWith('[')) {
+		const zone = hostname.indexOf('%');
+		return zone === -1 ? hostname.toLowerCase() : hostname.slice(0, zone).toLowerCase() + hostname.slice(zone);
+	}
+	const labels = hostname.toLowerCase().split('.');
+	const asciiLabels = labels.map(label => /[^\x00-\x7f]/.test(label) ? nodeurl.domainToASCII(label) : label);
+	return asciiLabels.some((label, i) => !label && labels[i]) ? undefined : asciiLabels.join('.'); // Empty if invalid.
+}
+
 function collectResult(results: ConnectionResult[], resolveProxy: string, connection: string, req: http.ClientRequest) {
 	const proxy = resolveProxy ? String(resolveProxy).trim().split(/\s+/, 1)[0] : 'EMPTY';
 	req.on('response', res => {
@@ -506,6 +557,22 @@ function proxyFromConfigURL(configURL: string | undefined) {
 	return undefined;
 }
 
+/**
+ * Returns the IPv4 address in the form WHATWG URL gives request hostnames, or `undefined` if the name is not an IPv4
+ * address. E.g., "192.168.001.001" → "192.168.1.1"
+ */
+function toCanonicalIPv4(name: string): string | undefined {
+	if (!/^[\da-fx.]+$/i.test(name)) {
+		return undefined; // E.g., a CIDR range (`192.168.1.1/24`) or a URL with a path, which would parse as the address alone.
+	}
+	try {
+		const { hostname } = new nodeurl.URL(`http://${name}/`);
+		return net.isIPv4(hostname) ? hostname : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 function shouldBypassProxy(value: string[]) {
 	if (value.includes("*")) {
 		return () => true;
@@ -514,16 +581,23 @@ function shouldBypassProxy(value: string[]) {
 		.map(s => s.trim().split(':', 2))
 		.map(([name, port]) => ({ name, port }))
 		.filter(filter => !!filter.name)
-		.map(({ name, port }) => {
+		.flatMap(({ name, port }) => {
 			const domain = name[0] === '.' ? name : `.${name}`;
-			return { domain, port };
+			// In addition to the name as written, because that can also be a suffix (e.g., `123` for `service.123`).
+			const ipv4 = toCanonicalIPv4(name);
+			return ipv4 && ipv4 !== name ? [{ domain, port }, { domain: `.${ipv4}`, port }] : [{ domain, port }];
 		});
 	if (!filters.length) {
 		return () => false;
 	}
 	return (hostname: string, port: string) => filters.some(({ domain, port: filterPort }) => {
-		return `.${hostname.toLowerCase()}`.endsWith(domain) && (!filterPort || port === filterPort);
+		return `.${hostname.toLowerCase()}`.endsWith(domain) && (!filterPort || isSamePort(port, filterPort));
 	});
+}
+
+/** Compares numerically, because WHATWG URL drops leading zeros (e.g., `08443` → `8443`) while the filter keeps them. */
+function isSamePort(port: string, filterPort: string) {
+	return port === filterPort || /^\d+$/.test(port) && /^\d+$/.test(filterPort) && Number(port) === Number(filterPort);
 }
 
 function noProxyFromEnv(envValue?: string) {
@@ -542,7 +616,7 @@ function noProxyFromConfig(noProxy: string[]) {
 
 export type ProxySupportSetting = 'override' | 'fallback' | 'on' | 'off';
 
-export type ResolveProxyWithRequest = (flags: { useProxySettings: boolean, addCertificatesV1: boolean, testCertificates?: (string | Buffer)[] }, req: http.ClientRequest, opts: http.RequestOptions, url: string, callback: (proxy?: string) => void) => void;
+export type ResolveProxyWithRequest = (flags: { useProxySettings: boolean, addCertificatesV1: boolean, testCertificates?: (string | Buffer)[] }, req: http.ClientRequest, opts: http.RequestOptions, url: string, callback: (proxy?: string, err?: unknown) => void) => void;
 
 export function createHttpPatch(params: ProxyAgentParams, originals: typeof http | typeof https, resolveProxy: ResolveProxyWithRequest) {
 	return {
@@ -597,7 +671,7 @@ export function createHttpPatch(params: ProxyAgentParams, originals: typeof http
 				} else {
 					options = { ...options };
 				}
-				const resolveP = (req: http.ClientRequest, opts: http.RequestOptions, url: string): Promise<string | undefined> => new Promise<string | undefined>(resolve => resolveProxy({ useProxySettings, addCertificatesV1, testCertificates: (options as SecureContextOptionsPatch).testCertificates }, req, opts, url, resolve));
+				const resolveP = (req: http.ClientRequest, opts: http.RequestOptions, url: string): Promise<string | undefined> => new Promise<string | undefined>((resolve, reject) => resolveProxy({ useProxySettings, addCertificatesV1, testCertificates: (options as SecureContextOptionsPatch).testCertificates }, req, opts, url, (proxy, err) => err ? reject(err) : resolve(proxy)));
 				const host = options.hostname || options.host;
 				const isLocalhost = !host || host === 'localhost' || host === '127.0.0.1'; // Avoiding https://github.com/microsoft/vscode/issues/120354
 				const agent = createPacProxyAgent(resolveP, {

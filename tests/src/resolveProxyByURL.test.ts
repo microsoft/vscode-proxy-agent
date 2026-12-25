@@ -1,5 +1,8 @@
 import * as assert from 'assert';
-import { createProxyResolver, getOrLoadAdditionalCertificates, loadSystemCertificates, Log, LogLevel, ProxyAgentParams, resetCaches } from '../../src';
+import { spawnSync } from 'child_process';
+import * as https from 'https';
+import * as path from 'path';
+import { createHttpPatch, createProxyResolver, getOrLoadAdditionalCertificates, loadSystemCertificates, Log, LogLevel, ProxyAgentParams, resetCaches } from '../../src';
 
 function createParams(overrides: Partial<ProxyAgentParams>): ProxyAgentParams {
 	const noop = () => { };
@@ -68,6 +71,153 @@ describe('resolveProxyByURL', function () {
 		assert.deepStrictEqual(await resolveProxyByURL('http://localhost:3000/'), {
 			url: undefined, type: 'DIRECT', source: 'localhost', result: 'DIRECT',
 		});
+	});
+
+	it('reports IPv6 loopback addresses as a direct connection', async function () {
+		const { resolveProxyByURL } = createProxyResolver(createParams({
+			getProxyURL: () => 'http://proxy.example.com:8080',
+		}));
+		const direct = { url: undefined, type: 'DIRECT', source: 'localhost', result: 'DIRECT' };
+		assert.deepStrictEqual([
+			await resolveProxyByURL('http://[::1]:3000/'),
+			await resolveProxyByURL('http://[::ffff:127.0.0.1]:3000/'),
+		], [direct, direct]);
+	});
+
+	it('caches system results per scheme, host and port', async function () {
+		const { resolveProxyByURL } = createProxyResolver(createParams({
+			resolveProxy: async url => `PROXY ${new URL(url).port || 'default'}.example.com:8080`,
+		}));
+		assert.deepStrictEqual([
+			(await resolveProxyByURL('https://example.com/a?q#h')).result,
+			(await resolveProxyByURL('https://example.com:8443/a')).result,
+			(await resolveProxyByURL('https://example.com/b')),
+		], [
+			'PROXY default.example.com:8080',
+			'PROXY 8443.example.com:8080',
+			{ url: 'http://default.example.com:8080', type: 'PROXY', source: 'system_cached', result: 'PROXY default.example.com:8080' },
+		]);
+	});
+
+	for (const host of ['service.123', '[fe80::1%eth0]']) {
+		it(`resolves ${host}, which WHATWG URL rejects`, async function () {
+			const { resolveProxyByURL } = createProxyResolver(createParams({
+				getProxyURL: () => 'http://proxy.example.com:8080',
+			}));
+			assert.strictEqual((await resolveProxyByURL(`http://${host}/`)).url, 'http://proxy.example.com:8080');
+
+			const { resolveProxyByURL: resolveSystem } = createProxyResolver(createParams({
+				resolveProxy: async url => `PROXY ${url.includes(':8443/') ? '8443' : 'default'}.example.com:8080`,
+			}));
+			const results = [];
+			for (const url of [`https://${host}/a`, `https://${host}:8443/a`, `https://${host}/b`]) {
+				const { result, source } = await resolveSystem(url);
+				results.push([result, source]);
+			}
+			assert.deepStrictEqual(results, [
+				['PROXY default.example.com:8080', 'system'],
+				['PROXY 8443.example.com:8080', 'system'],
+				['PROXY default.example.com:8080', 'system_cached'],
+			]);
+		});
+	}
+
+	it('keeps the case of IPv6 zone identifiers, which can be case-sensitive', async function () {
+		const { resolveProxyByURL } = createProxyResolver(createParams({
+			resolveProxy: async url => `PROXY ${url.includes('%EN0') ? 'upper' : 'lower'}.example.com:8080`,
+		}));
+		assert.deepStrictEqual([
+			(await resolveProxyByURL('http://[FE80::1%EN0]/')).result,
+			(await resolveProxyByURL('http://[fe80::1%en0]/')).result,
+		], ['PROXY upper.example.com:8080', 'PROXY lower.example.com:8080']);
+	});
+
+	it('applies no-proxy entries to hostnames WHATWG URL rejects', async function () {
+		const { resolveProxyByURL } = createProxyResolver(createParams({
+			getProxyURL: () => 'http://proxy.example.com:8080',
+			getNoProxyConfig: () => ['service.123:8443'],
+		}));
+		assert.deepStrictEqual([
+			(await resolveProxyByURL('https://user:pass@Service.123:8443/')).source,
+			(await resolveProxyByURL('https://service.123/')).source,
+		], ['noProxyConfig', 'setting']);
+	});
+
+	for (const addCertificatesV1 of [false, true]) {
+		it(`fails the request when the URL cannot be parsed (addCertificatesV1: ${addCertificatesV1})`, async function () {
+			const params = createParams({
+				getProxySupport: () => 'override',
+				addCertificatesV1: () => addCertificatesV1,
+				loadAdditionalCertificates: async () => [],
+			});
+			const request = createHttpPatch(params, https, createProxyResolver(params).resolveProxyWithRequest).request as typeof https.request;
+			const err = await new Promise<NodeJS.ErrnoException>((resolve, reject) => {
+				request({ hostname: 'not a host', path: '/' }, () => reject(new Error('Unexpected response')))
+					.on('error', resolve)
+					.end();
+			});
+			assert.strictEqual(err.code, 'ERR_INVALID_URL');
+		});
+	}
+
+	for (const [kind, createNoProxyParams] of [
+		['http.noProxy', (noProxy: string) => ({ getNoProxyConfig: () => [noProxy] })],
+		['NO_PROXY', (noProxy: string) => ({ env: { NO_PROXY: noProxy } })],
+	] as [string, (noProxy: string) => Partial<ProxyAgentParams>][]) {
+		it(`matches IPv4 addresses in ${kind} in any notation, keeping suffix and port matching`, async function () {
+			const bypassed = async (noProxy: string, url: string) => {
+				const { resolveProxyByURL } = createProxyResolver(createParams({
+					getProxyURL: () => 'http://proxy.example.com:8080',
+					...createNoProxyParams(noProxy),
+				}));
+				return (await resolveProxyByURL(url)).type === 'DIRECT';
+			};
+			const expected: [string, string, boolean][] = [
+				['192.168.001.001', 'http://192.168.001.001/', true],
+				['192.168.001.001', 'http://192.168.1.1/', true],
+				['192.168.1.1', 'http://192.168.001.001/', true],
+				['192.168.001.001', 'http://192.168.1.2/', false],
+				['0x0a.0.0.1:8443', 'https://0x0a.0.0.1:8443/', true],
+				['0x0a.0.0.1:8443', 'https://0x0a.0.0.1/', false],
+				['123', 'http://service.123/', true],
+				['0.1', 'http://10.0.0.1/', true],
+				['example.com', 'http://a.example.com/', true],
+				['example.com', 'http://notexample.com/', false],
+				['168.001.001', 'http://192.168.001.001/', true],
+				['192.168.1.1/24', 'http://192.168.1.1/', false],
+				['user@192.168.1.1', 'http://192.168.1.1/', false],
+				['example.com:08443', 'https://example.com:08443/', true],
+				['example.com:08443', 'https://example.com:8443/', true],
+				['xn--bcher-kva.123', 'http://BÜCHER.123/', true],
+			];
+			const actual = [];
+			for (const [noProxy, url] of expected) {
+				actual.push([noProxy, url, await bypassed(noProxy, url)]);
+			}
+			assert.deepStrictEqual(actual, expected);
+		});
+	}
+
+	it('does not emit the url.parse() deprecation warning (DEP0169)', function () {
+		const script = `require('./src').createProxyResolver({ ${[
+			'getProxyURL: () => undefined',
+			'getNoProxyConfig: () => []',
+			'addCertificatesV1: () => false',
+			'loadSystemCertificatesFromNode: () => false',
+			'log: { debug() { }, error() { } }',
+			'isUseHostProxyEnabled: () => true',
+			'resolveProxy: async () => "DIRECT"',
+			'env: {}',
+		].join(', ')} }).resolveProxyByURL('https://example.com/');`;
+		this.timeout(20000); // Starting a Node.js process with ts-node can take a few seconds in CI.
+		// Before Node.js 24, DEP0169 is only emitted with --pending-deprecation.
+		const { status, stderr } = spawnSync(process.execPath, ['--pending-deprecation', '-r', 'ts-node/register', '-e', script], {
+			cwd: path.join(__dirname, '..', '..'),
+			env: { ...process.env, TS_NODE_TRANSPILE_ONLY: 'true' }, // The test run already type-checks the source.
+			encoding: 'utf8',
+		});
+		assert.strictEqual(status, 0, stderr);
+		assert.doesNotMatch(stderr, /DEP0169/); // Other warnings, e.g., from dependencies, are not of interest.
 	});
 
 	it('reports the http.proxy setting source', async function () {
